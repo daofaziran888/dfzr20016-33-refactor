@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/api/triage", tags=["反馈分拣"])
@@ -202,10 +202,80 @@ def inquiry_with_predict(item: InquiryWithPredict):
 
 @router_feature.get("/model-stats")
 def get_model_stats():
-    """获取当前模型统计指标。"""
+    """获取当前模型统计指标。
+
+    输出字段与舍入保持历史契约不变；取数已收拢到 stats_source 共享读法，
+    每次调用同时留一张“实时查询”批次的统计来源核对单。
+    """
     from app.services.model_stats import ModelStatsService
     svc = ModelStatsService()
     return svc.compute_current_stats()
+
+
+class MisclassificationSampleRequest(BaseModel):
+    """凭统计受理编号 + 意图类别做误分抽查的请求。"""
+
+    round_ref: str | None = None
+    受理编号: str | None = None
+    意图类别: str = Field(min_length=1, max_length=64)
+    size: int = Field(default=20, ge=1, le=200)
+
+
+@router_feature.get("/stats-source/current")
+def stats_source_current():
+    """最近一次实时查询（GET /api/feature/model-stats）使用的统计来源核对单。"""
+    from app.services.stats_source import StatsSourceService
+    return StatsSourceService().current_sheet()
+
+
+@router_feature.get("/stats-source/rounds")
+def stats_source_rounds():
+    """已登记的刷新统计轮次及其统计来源核对单列表（按登记先后）。"""
+    from app.services.stats_source import StatsSourceService
+    return StatsSourceService().list_rounds()
+
+
+@router_feature.get("/stats-source/rounds/{round_ref}")
+def stats_source_round_detail(round_ref: str):
+    """按受理编号（如 MODE-0004）回查某一登记轮次冻结的统计来源核对单。"""
+    from app.services.stats_source import StatsSourceService
+    sheet = StatsSourceService().get_round(round_ref)
+    if sheet is None:
+        raise HTTPException(status_code=404, detail=f"未找到受理编号 {round_ref} 的统计来源核对单")
+    return sheet
+
+
+@router_feature.get("/stats-source/reconcile/{round_ref}")
+def stats_source_reconcile(round_ref: str, request: Request):
+    """回查已登记轮次：冻结批次重放、与当前有效集比对、给出选样能否继续的结论。
+
+    可选查询参数 ``category`` 或 ``意图类别`` 传入值班员选定的误分抽查类别，
+    结论会精确到该类别范围是否被轮次之后的变化触及。
+    """
+    from app.services.stats_source import StatsSourceService
+    category = request.query_params.get("category") or request.query_params.get("意图类别")
+    result = StatsSourceService().reconcile(round_ref, category=category)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"未找到受理编号 {round_ref} 的统计来源核对单")
+    return result
+
+
+@router_feature.post("/stats-source/misclassification-sample")
+def stats_source_misclassification_sample(item: MisclassificationSampleRequest):
+    """凭受理编号从该轮次冻结的有效预测集中按意图类别取误分抽查样本。"""
+    from app.services.stats_source import StatsSourceService
+    round_ref = item.round_ref or item.受理编号
+    if not round_ref:
+        raise HTTPException(status_code=422, detail="缺少受理编号（round_ref 或 受理编号）")
+    try:
+        result = StatsSourceService().sample_misclassification(
+            round_ref, item.意图类别, size=item.size
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"未找到受理编号 {round_ref} 的统计来源核对单")
+    return result
 
 
 @router_feature.get("/quality-report")

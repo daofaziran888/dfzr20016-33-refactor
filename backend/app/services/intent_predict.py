@@ -161,26 +161,17 @@ class IntentPredictService(BaseModuleService):
         }
 
     def compute_model_stats(self) -> dict[str, Any]:
-        """基于已确认的预测结果和人工复核计算模型统计数据。"""
-        predictions = [
-            row for row in store.rows("intent_predict")
-            if row.get("status") == "已确认"
-        ]
-        reviews = [
-            row for row in store.rows("human_review")
-            if row.get("status") == "已确认"
-        ]
+        """基于已确认的预测结果和人工复核计算模型统计数据。
 
-        total = len(predictions)
-        reviewed = len(reviews)
-        correct = sum(
-            1 for pred in predictions
-            if any(
-                rev.get("登记编号") == pred.get("登记编号") and
-                rev.get("原预测分类") == rev.get("人工判定")
-                for rev in reviews
-            )
-        )
+        有效集读取与模型统计模块共用 ``app.services.stats_source`` 的唯一取数入口；
+        本方法保留意图预测侧原有口径：分母为有效预测数（可为 0），比率四舍五入到 4 位。
+        """
+        from app.services.stats_source import read_stats_source
+
+        source = read_stats_source()
+        total = source.prediction_count
+        reviewed = source.review_count
+        correct = source.correct_count
 
         return {
             "total_predictions": total,

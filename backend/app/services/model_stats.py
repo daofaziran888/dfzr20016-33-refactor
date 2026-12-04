@@ -5,6 +5,13 @@ from datetime import date
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.stats_source import (
+    KIND_LIVE,
+    KIND_ROUND,
+    build_source_checklist,
+    read_stats_source,
+    registry,
+)
 from app.store import store
 
 
@@ -36,7 +43,10 @@ class ModelStatsService(BaseModuleService):
             return None, f"动作「{action}」不在可执行范围内"
 
         if action == "刷新统计":
-            stats = self.compute_current_stats()
+            # 与意图预测服务共用同一份有效预测/复核读法；本方法只保留模型统计
+            # 自己的分母兜底（空集 total=1）、原始浮点口径与 .2% 展示舍入。
+            source = read_stats_source()
+            stats = self._stats_from_source(source)
             today = date.today().strftime("%Y-%m-%d")
             new_id = max((int(row.get("id", 0)) for row in store.rows(self.MODULE)), default=0) + 1
             new_entry = {
@@ -54,6 +64,25 @@ class ModelStatsService(BaseModuleService):
                 "abnormal": False,
             }
             store.rows(self.MODULE).append(new_entry)
+
+            # 登记轮次的统计来源核对单：冻结本次取数批次，凭受理编号（MODE-xxxx）
+            # 即可回查这一轮实际使用的有效预测/复核材料。写入走当前编辑事务，
+            # 与上面的统计行追加一起提交。
+            checklist = build_source_checklist(
+                source=source,
+                kind=KIND_ROUND,
+                round_ref=new_entry["登记编号"],
+                model_stats_id=new_id,
+            )
+            checklist["统计输出"] = {
+                "model_stats": stats,
+                "登记行": {field_name: new_entry.get(field_name) for field_name in self.LIST_FIELDS},
+                "展示舍入": {
+                    "准确率": f"{stats['accuracy']:.2%}",
+                    "复核占比": f"{stats['review_ratio']:.2%}",
+                },
+            }
+            registry.save(checklist)
             return new_entry, f"{self.ENTITY}已刷新"
 
         entry["status"] = target
@@ -61,27 +90,12 @@ class ModelStatsService(BaseModuleService):
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
         return entry, f"{self.ENTITY}已{action}"
 
-    def compute_current_stats(self) -> dict[str, Any]:
-        """实时计算当前模型准确率统计。"""
-        predictions = [
-            row for row in store.rows("intent_predict")
-            if row.get("status") == "已确认"
-        ]
-        reviews = [
-            row for row in store.rows("human_review")
-            if row.get("status") == "已确认"
-        ]
-
-        total = len(predictions) or 1
-        reviewed = len(reviews)
-        correct = sum(
-            1 for pred in predictions
-            if any(
-                rev.get("登记编号") == pred.get("登记编号")
-                and rev.get("原预测分类") == rev.get("人工判定")
-                for rev in reviews
-            )
-        )
+    def _stats_from_source(self, source: Any) -> dict[str, Any]:
+        """按模型统计既有口径从共享取数快照计算指标（不做四舍五入）。"""
+        predictions = source.predictions
+        total = source.prediction_count or 1
+        reviewed = source.review_count
+        correct = source.correct_count
 
         return {
             "total_predictions": total,
@@ -94,6 +108,21 @@ class ModelStatsService(BaseModuleService):
                 if _safe_float(p.get("置信度分数", 0)) >= 0.18
             ) / total if total else 0,
         }
+
+    def compute_current_stats(self) -> dict[str, Any]:
+        """实时计算当前模型准确率统计，并留一张实时查询批次的来源核对单。"""
+        source = read_stats_source()
+        stats = self._stats_from_source(source)
+        checklist = build_source_checklist(source=source, kind=KIND_LIVE)
+        checklist["统计输出"] = {
+            "model_stats": stats,
+            "展示舍入": {
+                "准确率": f"{stats['accuracy']:.2%}",
+                "复核占比": f"{stats['review_ratio']:.2%}",
+            },
+        }
+        registry.save(checklist)
+        return stats
 
     def get_daily_stats(self) -> list[dict[str, Any]]:
         """按日期分组统计。"""
